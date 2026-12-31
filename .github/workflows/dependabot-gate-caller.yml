@@ -5,6 +5,8 @@ on:
 
 permissions:
   vulnerability-alerts: read
+  contents: read
+  pull-requests: read
 
 jobs:
   dependabot-gate:
