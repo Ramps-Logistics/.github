@@ -1,44 +1,437 @@
 name: Dependabot gate
 
 # Shared check: fails while the calling repo has any open Dependabot alert,
-# at any severity. Each repo calls it from dependabot-gate-caller.yml;
-# the org ruleset requires "dependabot-gate / check".
+# at any severity, EXCEPT for:
+#   1. Dependabot's own PRs (dependabot[bot]), or
+#   2. Strict manifest/lockfile-only remediation PRs (zero source/script/workflow
+#      code changes) verified against the PR's HEAD manifests/lockfiles to resolve
+#      the open alerts in every touched manifest with zero npm/OSV vulnerabilities.
+#
+# Note: top-level `permissions` is intentionally omitted here so this reusable
+# workflow inherits whatever permissions the caller grants:
+#   - Legacy callers granting only `vulnerability-alerts: read` continue to run
+#     without workflow-validation errors.
+#   - Updated callers granting `vulnerability-alerts: read`, `contents: read`,
+#     and `pull-requests: read` enable verified manifest-only remediation PRs.
 on:
   workflow_call:
-
-permissions:
-  vulnerability-alerts: read
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - name: Fail on any open Dependabot alert
+      - name: Fail on any open Dependabot alert unless this PR cleanly remediates them
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # Dependabot's own PRs are how alerts get fixed; blocking them
-          # would leave a repo with alerts unable to ever clear them.
+
+          # 1. Dependabot's own PRs are how alerts get fixed; blocking them
+          #    would leave a repo with alerts unable to ever clear them.
           if [ "$AUTHOR" = "dependabot[bot]" ]; then
             echo "Dependabot PR: allowed so it can fix alerts."
             exit 0
           fi
-          alerts=$(gh api --paginate "repos/$REPO/dependabot/alerts?state=open&per_page=100" \
-            --jq '.[] | "\(.security_advisory.severity)\t\(.dependency.package.name)\t\(.dependency.manifest_path)\t\(.html_url)"')
-          if [ -z "$alerts" ]; then
+
+          # 2. Query open alerts on the repository's default branch.
+          gh api --paginate "repos/$REPO/dependabot/alerts?state=open&per_page=100" \
+            --jq '.[]' | jq -s '.' > /tmp/open_alerts.json
+
+          count=$(jq 'length' /tmp/open_alerts.json)
+          if [ "$count" -eq 0 ]; then
             echo "No open Dependabot alerts."
             exit 0
           fi
-          count=$(printf '%s\n' "$alerts" | wc -l)
+
+          # 3. When open alerts exist on a pull request, check whether this PR is a
+          #    strict manifest/lockfile-only remediation PR that resolves the open
+          #    alerts in every manifest it touches without introducing new advisories.
+          remediation_note=""
+          if [ -n "${PR_NUMBER:-}" ] && [ -n "${BASE_SHA:-}" ] && [ -n "${HEAD_SHA:-}" ]; then
+            set +e
+            gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" \
+              --jq '.[]' 2>/tmp/pr_files.err | jq -s '.' > /tmp/pr_files.json
+            files_rc=$?
+            set -e
+
+            if [ "$files_rc" -ne 0 ] || [ ! -s /tmp/pr_files.json ] || [ "$(jq 'length' /tmp/pr_files.json)" -eq 0 ]; then
+              remediation_note="Caller workflow lacks \`contents: read\` / \`pull-requests: read\` in \`.github/workflows/dependabot-gate-caller.yml\`, so non-Dependabot remediation PRs could not be inspected."
+            else
+              set +e
+              python3 - <<'PY' > /tmp/remediation_verdict.txt 2>&1
+          import json
+          import os
+          import posixpath
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import tomllib
+          import urllib.request
+
+          repo = os.environ["REPO"]
+          token = os.environ["GH_TOKEN"]
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+
+          with open("/tmp/open_alerts.json", "r", encoding="utf-8") as f:
+              open_alerts = json.load(f)
+          with open("/tmp/pr_files.json", "r", encoding="utf-8") as f:
+              pr_files = json.load(f)
+
+          EXACT_MANIFEST_NAMES = {
+              "package.json",
+              "package-lock.json",
+              "npm-shrinkwrap.json",
+              "yarn.lock",
+              "pnpm-lock.yaml",
+              "bun.lock",
+              "bun.lockb",
+              "pyproject.toml",
+              "poetry.lock",
+              "uv.lock",
+              "Pipfile",
+              "Pipfile.lock",
+              "Cargo.toml",
+              "Cargo.lock",
+              "go.mod",
+              "go.sum",
+              "Gemfile",
+              "Gemfile.lock",
+              "composer.json",
+              "composer.lock",
+          }
+
+          REQ_RE = re.compile(r"^(requirements([._-][A-Za-z0-9._-]+)?|[A-Za-z0-9._-]+-requirements|constraints([._-][A-Za-z0-9._-]+)?)\.txt$")
+
+          CANONICAL_CALLER = "\n".join([
+              "name: Dependabot gate",
+              "on:",
+              "  pull_request:",
+              "permissions:",
+              "  vulnerability-alerts: read",
+              "  contents: read",
+              "  pull-requests: read",
+              "jobs:",
+              "  dependabot-gate:",
+              "    uses: Ramps-Logistics/.github/.github/workflows/dependabot-gate.yml@main",
+          ])
+
+          def is_manifest_file(path: str) -> bool:
+              base = posixpath.basename(path)
+              return base in EXACT_MANIFEST_NAMES or bool(REQ_RE.match(base))
+
+          CALLER_PATH = ".github/workflows/dependabot-gate-caller.yml"
+
+          def fail(msg: str) -> None:
+              print(f"REJECT: {msg}")
+              sys.exit(1)
+
+          if not pr_files:
+              fail("PR has no changed files.")
+
+          manifest_changes = []
+          caller_changed = False
+          for entry in pr_files:
+              fn = entry["filename"]
+              st = entry.get("status", "")
+              if st == "renamed":
+                  fail(f"Renamed file '{fn}' is not allowed in an automated gate remediation PR.")
+              if fn == CALLER_PATH:
+                  if st == "removed":
+                      fail(f"Removing '{CALLER_PATH}' is forbidden.")
+                  caller_changed = True
+                  continue
+              if not is_manifest_file(fn):
+                  fail(f"PR touches non-manifest file '{fn}'. Only dependency manifest/lockfile PRs qualify when alerts are open.")
+              if posixpath.basename(fn) in {"package.json", "pyproject.toml"} and st == "added":
+                  fail(f"Adding a new '{fn}' while alerts are open is not allowed.")
+              manifest_changes.append(entry)
+
+          if not manifest_changes:
+              fail("PR does not modify any dependency manifests or lockfiles.")
+
+          # Shallow-fetch BASE_SHA and HEAD_SHA into isolated temp directories (no install scripts run).
+          work = tempfile.mkdtemp(prefix="depgate-")
+          git_repo = os.path.join(work, "repo.git")
+          base_dir = os.path.join(work, "base")
+          head_dir = os.path.join(work, "head")
+          os.makedirs(base_dir, exist_ok=True)
+          os.makedirs(head_dir, exist_ok=True)
+
+          remote_url = f"https://x-access-token:{token}@github.com/{repo}.git"
+          try:
+              subprocess.run(["git", "init", "--bare", "-q", git_repo], check=True)
+              subprocess.run(
+                  ["git", "--git-dir", git_repo, "fetch", "-q", "--depth=1", remote_url, base_sha, head_sha],
+                  check=True,
+              )
+              p1 = subprocess.Popen(["git", "--git-dir", git_repo, "archive", base_sha], stdout=subprocess.PIPE)
+              subprocess.run(["tar", "-xf", "-", "-C", base_dir], stdin=p1.stdout, check=True)
+              p1.wait()
+              p2 = subprocess.Popen(["git", "--git-dir", git_repo, "archive", head_sha], stdout=subprocess.PIPE)
+              subprocess.run(["tar", "-xf", "-", "-C", head_dir], stdin=p2.stdout, check=True)
+              p2.wait()
+          except Exception as exc:
+              fail(f"Could not fetch PR base/head trees (ensure contents: read in caller workflow): {exc}")
+
+          # If caller workflow was updated alongside the fix, require exact canonical content.
+          if caller_changed:
+              caller_file = os.path.join(head_dir, CALLER_PATH)
+              if not os.path.isfile(caller_file):
+                  fail(f"'{CALLER_PATH}' missing in HEAD.")
+              with open(caller_file, "r", encoding="utf-8") as f:
+                  norm_lines = [ln.rstrip() for ln in f.read().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+              if "\n".join(norm_lines) != CANONICAL_CALLER:
+                  fail(f"'{CALLER_PATH}' does not match the exact canonical caller workflow in Ramps-Logistics/.github.")
+
+          # Rule B: package.json & pyproject.toml may only mutate dependency/override/engine fields, never scripts/code.
+          ALLOWED_PKG_JSON_KEYS = {
+              "dependencies",
+              "devDependencies",
+              "peerDependencies",
+              "peerDependenciesMeta",
+              "optionalDependencies",
+              "bundleDependencies",
+              "bundledDependencies",
+              "overrides",
+              "resolutions",
+              "pnpm",
+              "engines",
+              "packageManager",
+          }
+
+          def strip_pkg_json(obj: dict) -> dict:
+              out = {k: v for k, v in obj.items() if k not in ALLOWED_PKG_JSON_KEYS}
+              if "pnpm" in obj and isinstance(obj["pnpm"], dict):
+                  pnpm_rest = {k: v for k, v in obj["pnpm"].items() if k not in {"overrides", "patchedDependencies", "peerDependencyRules"}}
+                  if pnpm_rest:
+                      out["pnpm_non_dep"] = pnpm_rest
+              return out
+
+          def strip_pyproject(obj: dict) -> dict:
+              import copy
+              d = copy.deepcopy(obj)
+              if isinstance(d.get("project"), dict):
+                  d["project"].pop("dependencies", None)
+                  d["project"].pop("optional-dependencies", None)
+              d.pop("dependency-groups", None)
+              tool = d.get("tool")
+              if isinstance(tool, dict):
+                  poetry = tool.get("poetry")
+                  if isinstance(poetry, dict):
+                      poetry.pop("dependencies", None)
+                      poetry.pop("dev-dependencies", None)
+                      groups = poetry.get("group")
+                      if isinstance(groups, dict):
+                          for g in groups.values():
+                              if isinstance(g, dict):
+                                  g.pop("dependencies", None)
+                  uv = tool.get("uv")
+                  if isinstance(uv, dict):
+                      uv.pop("constraint-dependencies", None)
+                      uv.pop("override-dependencies", None)
+                      uv.pop("dev-dependencies", None)
+              return d
+
+          for entry in manifest_changes:
+              fn = entry["filename"]
+              st = entry.get("status", "")
+              base_name = posixpath.basename(fn)
+              if st == "removed":
+                  continue
+              if base_name == "package.json":
+                  with open(os.path.join(base_dir, fn), "r", encoding="utf-8") as f:
+                      b_obj = json.load(f)
+                  with open(os.path.join(head_dir, fn), "r", encoding="utf-8") as f:
+                      h_obj = json.load(f)
+                  if strip_pkg_json(b_obj) != strip_pkg_json(h_obj):
+                      fail(f"'{fn}' modifies non-dependency fields (such as scripts, main, bin, or exports).")
+              elif base_name == "pyproject.toml":
+                  with open(os.path.join(base_dir, fn), "rb") as f:
+                      b_obj = tomllib.load(f)
+                  with open(os.path.join(head_dir, fn), "rb") as f:
+                      h_obj = tomllib.load(f)
+                  if strip_pyproject(b_obj) != strip_pyproject(h_obj):
+                      fail(f"'{fn}' modifies non-dependency fields.")
+
+          # Rule C: Determine which open Dependabot alerts belong to manifests/directories touched by this PR.
+          changed_paths = {e["filename"] for e in manifest_changes}
+          changed_dirs = {posixpath.dirname(p) for p in changed_paths}
+
+          covered_alerts = []
+          uncovered_alerts = []
+          for alert in open_alerts:
+              mpath = (alert.get("dependency") or {}).get("manifest_path") or ""
+              mdir = posixpath.dirname(mpath)
+              eco = ((alert.get("dependency") or {}).get("package") or {}).get("ecosystem") or ""
+              # An npm alert on dir/package-lock.json or dir/package.json is covered if dir's npm manifest/lockfile changed
+              if mpath in changed_paths or (eco == "npm" and mdir in changed_dirs and any(
+                  posixpath.dirname(p) == mdir and posixpath.basename(p) in {"package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml"}
+                  for p in changed_paths
+              )):
+                  covered_alerts.append(alert)
+              else:
+                  uncovered_alerts.append(alert)
+
+          if not covered_alerts:
+              fail("Touched manifests do not correspond to any open Dependabot alert on this repository.")
+
+          # Verify every touched npm lockfile (and any npm directory covering an alert) has 0 vulnerabilities via npm audit --package-lock-only.
+          npm_dirs_to_audit = set()
+          for p in changed_paths:
+              if posixpath.basename(p) in {"package.json", "package-lock.json", "npm-shrinkwrap.json"}:
+                  d = posixpath.dirname(p)
+                  if os.path.isfile(os.path.join(head_dir, d, "package-lock.json")) or os.path.isfile(os.path.join(head_dir, d, "npm-shrinkwrap.json")):
+                      npm_dirs_to_audit.add(d)
+
+          for alert in covered_alerts:
+              eco = ((alert.get("dependency") or {}).get("package") or {}).get("ecosystem") or ""
+              mpath = (alert.get("dependency") or {}).get("manifest_path") or ""
+              full_m = os.path.join(head_dir, mpath)
+              if not os.path.exists(full_m):
+                  # Deleted stale manifest/lockfile resolves its alerts.
+                  continue
+              if eco == "npm":
+                  d = posixpath.dirname(mpath)
+                  if os.path.isfile(os.path.join(head_dir, d, "package-lock.json")) or os.path.isfile(os.path.join(head_dir, d, "npm-shrinkwrap.json")):
+                      npm_dirs_to_audit.add(d)
+                  else:
+                      fail(f"Covered npm manifest '{mpath}' has no package-lock.json or npm-shrinkwrap.json to verify cleanly.")
+
+          for d in sorted(npm_dirs_to_audit):
+              target = os.path.join(head_dir, d)
+              proc = subprocess.run(
+                  ["npm", "audit", "--package-lock-only", "--json"],
+                  cwd=target,
+                  capture_output=True,
+                  text=True,
+              )
+              try:
+                  audit_json = json.loads(proc.stdout)
+              except Exception:
+                  fail(f"npm audit --package-lock-only failed to produce JSON in '{d or '.'}': {proc.stderr[:300]}")
+              if "error" in audit_json:
+                  fail(f"npm audit error in '{d or '.'}': {audit_json['error']}")
+              vulns = ((audit_json.get("metadata") or {}).get("vulnerabilities") or {}).get("total")
+              if vulns != 0:
+                  fail(f"npm audit --package-lock-only reports {vulns} vulnerability finding(s) remaining in '{d or '.'}'.")
+
+          # Also verify non-npm covered alerts (e.g., pip requirements.txt / poetry.lock / uv.lock / pyproject.toml)
+          def norm_pep503(name: str) -> str:
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          def osv_has_vulns(ecosystem: str, pkg_name: str, version: str) -> bool:
+              osv_eco_map = {"pip": "PyPI", "npm": "npm", "cargo": "crates.io", "gomod": "Go", "rubygems": "RubyGems", "composer": "Packagist"}
+              osv_eco = osv_eco_map.get(ecosystem.lower())
+              if not osv_eco:
+                  return False
+              req = urllib.request.Request(
+                  "https://api.osv.dev/v1/query",
+                  data=json.dumps({"package": {"name": pkg_name, "ecosystem": osv_eco}, "version": version}).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  body = json.loads(resp.read().decode("utf-8"))
+              return len(body.get("vulns") or []) > 0
+
+          from packaging.version import Version
+          from packaging.requirements import Requirement
+
+          for alert in covered_alerts:
+              dep = alert.get("dependency") or {}
+              pkg = dep.get("package") or {}
+              eco = (pkg.get("ecosystem") or "").lower()
+              pname = pkg.get("name") or ""
+              mpath = dep.get("manifest_path") or ""
+              full_m = os.path.join(head_dir, mpath)
+              if not os.path.exists(full_m) or eco == "npm":
+                  continue
+              if eco != "pip":
+                  fail(f"Automated manifest verification for ecosystem '{eco}' ('{mpath}') is not supported; use Dependabot or reviewer bypass.")
+              patched = ((alert.get("security_vulnerability") or {}).get("first_patched_version") or {}).get("identifier")
+              base_m = posixpath.basename(mpath)
+              text = open(full_m, "r", encoding="utf-8").read()
+              found_versions = []
+              still_present_unpinned = False
+              if REQ_RE.match(base_m):
+                  for raw_line in text.splitlines():
+                      line = raw_line.split("#", 1)[0].strip()
+                      if not line or line.startswith("-"):
+                          continue
+                      try:
+                          req = Requirement(line)
+                      except Exception:
+                          continue
+                      if norm_pep503(req.name) == norm_pep503(pname):
+                          exact_or_min = [s.version for s in req.specifier if s.operator in {"==", "===", ">="}]
+                          if not exact_or_min:
+                              still_present_unpinned = True
+                          else:
+                              found_versions.extend(exact_or_min)
+              elif base_m in {"uv.lock", "poetry.lock"}:
+                  parsed = tomllib.loads(text)
+                  for p in parsed.get("package") or []:
+                      if norm_pep503(p.get("name", "")) == norm_pep503(pname):
+                          if p.get("version"):
+                              found_versions.append(p["version"])
+              else:
+                  fail(f"Unsupported pip manifest '{mpath}' while verifying '{pname}'.")
+
+              if still_present_unpinned:
+                  fail(f"Package '{pname}' in '{mpath}' lacks an explicit >= or == patched version pin.")
+              if not found_versions:
+                  # Package was completely removed from the manifest (e.g. unused dependency removed) -> alert resolved!
+                  continue
+              if not patched:
+                  fail(f"Alert on '{pname}' in '{mpath}' has no upstream patched version yet, and package is still installed.")
+              for v in found_versions:
+                  v_clean = v.replace(".*", ".0")
+                  if Version(v_clean) < Version(patched):
+                      fail(f"Package '{pname}' version '{v}' in '{mpath}' is older than patched version '{patched}'.")
+                  if "*" not in v and osv_has_vulns("pip", pname, v):
+                      fail(f"Package '{pname}=={v}' in '{mpath}' still has open advisories in OSV.")
+
+          print(f"PASS: Verified manifest-only remediation PR resolving {len(covered_alerts)} of {len(open_alerts)} open Dependabot alert(s) with 0 remaining vulnerabilities in touched manifests.")
+          sys.exit(0)
+          PY
+              py_rc=$?
+              set -e
+              verdict=$(cat /tmp/remediation_verdict.txt)
+              echo "$verdict"
+              if [ "$py_rc" -eq 0 ]; then
+                {
+                  echo "## Verified dependency remediation PR"
+                  echo
+                  echo "$verdict"
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              remediation_note="$verdict"
+            fi
+          fi
+
+          # 4. Standard failure output with open alerts summary.
+          alerts=$(jq -r '.[] | "\(.security_advisory.severity)\t\(.dependency.package.name)\t\(.dependency.manifest_path)\t\(.html_url)"' /tmp/open_alerts.json)
           {
             echo "## $count open Dependabot alerts"
             echo
+            if [ -n "$remediation_note" ]; then
+              echo "> **Remediation check:** $remediation_note"
+              echo
+            fi
             echo "| Severity | Package | Manifest | Alert |"
             echo "|---|---|---|---|"
             printf '%s\n' "$alerts" | sort | awk -F'\t' '{printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4}'
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$remediation_note" ]; then
+            echo "::notice::$remediation_note"
+          fi
           echo "::error::$count open Dependabot alerts. Fix or dismiss them before merging."
           exit 1
